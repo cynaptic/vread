@@ -1,6 +1,14 @@
-use std::io::{self, BufRead, Write};
+use std::env;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Write};
 use terminal_size::{terminal_size, Width, Height};
 use unicode_width::UnicodeWidthChar;
+use crossterm::{
+    event::{self, Event, KeyCode, KeyModifiers},
+    terminal::{self, ClearType},
+    execute,
+    cursor,
+};
 
 fn text_to_columns(text: &str, col_height: usize) -> Vec<Vec<char>> {
     let chars: Vec<char> = text.chars().collect();
@@ -28,6 +36,51 @@ fn char_padded(c: char) -> String {
     }
 }
 
+fn render_page(
+    columns: &[Vec<char>],
+    page_idx: usize,
+    cols_per_page: usize,
+    col_height: usize,
+    term_width: usize,
+    total_pages: usize,
+) -> String {
+    let start = page_idx * cols_per_page;
+    let end = (start + cols_per_page).min(columns.len());
+    let page_cols: Vec<_> = columns[start..end].to_vec();
+
+    let actual_cols = page_cols.len();
+    let empty_cols = cols_per_page.saturating_sub(actual_cols);
+    let left_padding = empty_cols * 4;
+
+    let mut output = String::new();
+
+    for row in 0..col_height {
+        for _ in 0..left_padding {
+            output.push(' ');
+        }
+        for (i, col) in page_cols.iter().rev().enumerate() {
+            if i > 0 {
+                output.push_str("  ");
+            }
+            output.push_str(&char_padded(col[row]));
+        }
+        output.push_str("\r\n");
+    }
+
+    let page_num = page_idx + 1;
+    let label = format!("[ {}/{} | arrows:flip q:quit ]", page_num, total_pages);
+    let pad_total = term_width.saturating_sub(label.len());
+    let pad_left = pad_total / 2;
+    let pad_right = pad_total - pad_left;
+
+    output.push_str("\r\n");
+    output.push_str(&"-".repeat(pad_left));
+    output.push_str(&label);
+    output.push_str(&"-".repeat(pad_right));
+
+    output
+}
+
 fn main() {
     if let Err(e) = run() {
         if e.kind() != io::ErrorKind::BrokenPipe {
@@ -38,6 +91,12 @@ fn main() {
 }
 
 fn run() -> io::Result<()> {
+    let args: Vec<String> = env::args().collect();
+    if args.len() != 2 {
+        eprintln!("Usage: {} <file>", args[0]);
+        std::process::exit(1);
+    }
+
     let (term_width, term_height) = terminal_size()
         .map(|(Width(w), Height(h))| (w as usize, h as usize))
         .unwrap_or((80, 24));
@@ -45,10 +104,11 @@ fn run() -> io::Result<()> {
     let col_height = term_height.saturating_sub(4).max(10);
     let cols_per_page = (term_width / 4).max(1);
 
-    let stdin = io::stdin();
+    let file = File::open(&args[1])?;
+    let reader = BufReader::new(file);
     let mut full_text = String::new();
 
-    for line in stdin.lock().lines() {
+    for line in reader.lines() {
         let line = line?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -74,44 +134,58 @@ fn run() -> io::Result<()> {
         return Ok(());
     }
 
-    let stdout = io::stdout();
-    let mut out = stdout.lock();
-
     let total_pages = (columns.len() + cols_per_page - 1) / cols_per_page;
 
-    for page_idx in 0..total_pages {
-        let start = page_idx * cols_per_page;
-        let end = (start + cols_per_page).min(columns.len());
-        let page_cols: Vec<_> = columns[start..end].to_vec();
+    terminal::enable_raw_mode()?;
+    let mut stdout = io::stdout();
 
-        let actual_cols = page_cols.len();
-        let empty_cols = cols_per_page.saturating_sub(actual_cols);
-        let left_padding = empty_cols * 4;
+    let mut current_page = 0;
 
-        for row in 0..col_height {
-            let mut line = String::new();
-            for _ in 0..left_padding {
-                line.push(' ');
-            }
-            for (i, col) in page_cols.iter().rev().enumerate() {
-                if i > 0 {
-                    line.push_str("  ");
+    loop {
+        execute!(
+            stdout,
+            terminal::Clear(ClearType::All),
+            cursor::MoveTo(0, 0)
+        )?;
+
+        let page_content = render_page(
+            &columns,
+            current_page,
+            cols_per_page,
+            col_height,
+            term_width,
+            total_pages,
+        );
+        write!(stdout, "{}", page_content)?;
+        stdout.flush()?;
+
+        if let Event::Key(key_event) = event::read()? {
+            match key_event.code {
+                KeyCode::Char('q') | KeyCode::Esc => break,
+                KeyCode::Char('c') if key_event.modifiers.contains(KeyModifiers::CONTROL) => break,
+                KeyCode::Right | KeyCode::Down | KeyCode::Char(' ') | KeyCode::Enter | KeyCode::Char('j') | KeyCode::Char('l') => {
+                    if current_page + 1 < total_pages {
+                        current_page += 1;
+                    }
                 }
-                line.push_str(&char_padded(col[row]));
+                KeyCode::Left | KeyCode::Up | KeyCode::Char('k') | KeyCode::Char('h') | KeyCode::Backspace => {
+                    if current_page > 0 {
+                        current_page -= 1;
+                    }
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    current_page = 0;
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    current_page = total_pages - 1;
+                }
+                _ => {}
             }
-            writeln!(out, "{}", line)?;
         }
-
-        let page_num = page_idx + 1;
-        let label = format!(" [ Page {}/{} ] ", page_num, total_pages);
-        let pad_total = term_width.saturating_sub(label.len());
-        let pad_left = pad_total / 2;
-        let pad_right = pad_total - pad_left;
-
-        writeln!(out)?;
-        writeln!(out, "{}{}{}", "━".repeat(pad_left), label, "━".repeat(pad_right))?;
-        writeln!(out)?;
     }
+
+    terminal::disable_raw_mode()?;
+    execute!(stdout, terminal::Clear(ClearType::All), cursor::MoveTo(0, 0))?;
 
     Ok(())
 }
